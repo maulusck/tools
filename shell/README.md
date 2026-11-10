@@ -1,7 +1,7 @@
 # scripts
-personal scripts that fucking sucks
+personal scripts that fucking suck
 
 trying make some order out of this:
-- `archive`: old scripts 'too-good-to-go'
+- `archive`: old scripts "too good to go"
 - `triage`: good ideas, bad scripts
 - `.`: actually useful scripts
