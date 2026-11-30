@@ -1,0 +1,147 @@
+#!/bin/sh
+# slidescrot v1.3 - GIF/WebP slideshow from ad-hoc screenshots taken with a hotkey.
+# Needs: Xorg, xinput, xmodmap, ImageMagick 7 (magick). POSIX sh.
+# Optional: paplay or aplay for the shutter sound (else terminal bell).
+
+usage() {
+	cat <<EOF
+usage: slidescrot [-qr] [-k KEY] [-d SEC] OUT.gif|OUT.webp
+Press KEY in any window to take a frame; Ctrl-C here saves OUT (.webp = lossless).
+  -r      select a screen region first (used for every frame)
+  -k KEY  frame key name (default F8; names: xmodmap -pke)
+  -d SEC  seconds per frame (default 1)
+  -q      no shutter sound
+EOF
+}
+die() { printf 'slidescrot: %s\n' "$*" >&2; exit 1; }
+
+region='' keyname=F8 delay=1 quiet=''
+while getopts qrk:d:h opt; do
+	case $opt in
+	q) quiet=1 ;;
+	r) region=1 ;;
+	k) keyname=$OPTARG ;;
+	d) delay=$OPTARG ;;
+	h) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+out=$1
+case $out in *.gif | *.webp) ;; *) die "OUT must end in .gif or .webp" ;; esac
+ext=${out##*.} # magick picks the format from it
+
+for c in xinput xmodmap magick; do
+	command -v "$c" >/dev/null || die "missing: $c"
+done
+[ -n "$DISPLAY" ] || die "no X display"
+case $delay in '' | '.' | *[!0-9.]* | *.*.*) die "bad -d: $delay" ;; esac
+[ -w "$(dirname -- "$out")" ] || die "can't write: $(dirname -- "$out")"
+key=$(xmodmap -pke | awk -v n="$keyname" '$4 == n { print $2; exit }')
+[ -n "$key" ] || die "unknown key: $keyname"
+
+# mkdir is atomic and won't follow a planted symlink; trap only once it's ours
+tmp=${XDG_RUNTIME_DIR:-/tmp}/slidescrot.$$
+mkdir -m 700 "$tmp" || die "can't create $tmp"
+pid=''
+trap 'kill $pid 2>/dev/null; rm -rf -- "$tmp"' EXIT
+trap 'exit 1' HUP TERM
+export MAGICK_TEMPORARY_PATH="$tmp" # ImageMagick scratch files die with $tmp too
+
+# Shutter: synthesize a camera "click-clack" once (two noise bursts ringing
+# 2-pole resonators; raw 22.05 kHz s16le mono, 0.12 s) and play it per frame.
+# No player, or it fails: terminal bell.
+play=''
+if [ -z "$quiet" ]; then
+	if command -v paplay >/dev/null; then
+		play='paplay --raw --format=s16le --rate=22050 --channels=1'
+	elif command -v aplay >/dev/null; then
+		play='aplay -q -t raw -f S16_LE -r 22050 -c 1'
+	fi
+	[ -z "$play" ] || LC_ALL=C awk '
+	function res(k, x,  y) { # resonator k: a damped ring at a fixed pitch
+		y = A[k] * Y1[k] - B[k] * Y2[k] + G[k] * x
+		Y2[k] = Y1[k]; Y1[k] = y
+		return y
+	}
+	BEGIN {
+		# A = 2r*cos(w), B = r^2, G = sin(w), w = 2*pi*f/22050
+		# (precomputed: some awks lack cos/sin)
+		A[1] = 1.544048; B[1] = .992016; G[1] = .6318 # 2.4 kHz body ring, 11 ms
+		A[2] = .120062;  B[2] = .984064; G[2] = .9982 # 5.3 kHz metal tick, 6 ms
+		n = 2646 # 0.12 s
+		for (i = 0; i < n; i++) {
+			t = i / 22050; x = 0 # 2 ms bursts: shutter opens, then closes
+			if (t < .002) x = (rand() - .5) * (1 - t / .002)
+			else if (t > .055 && t < .057) x = .7 * (rand() - .5) * (1 - (t - .055) / .002)
+			s[i] = .25 * res(1, x) + .2 * res(2, x) + x
+			if (s[i] > pk) pk = s[i]; if (-s[i] > pk) pk = -s[i]
+		}
+		for (i = 0; i < n; i++) { # 16-bit little-endian, peak ~90%
+			b = int(s[i] * 29000 / pk); if (b < 0) b += 65536
+			printf "%c%c", b % 256, int(b / 256)
+		}
+	}' >"$tmp/shutter.raw"
+fi
+shutter() {
+	[ -n "$quiet" ] && return
+	# shellcheck disable=SC2086 # $play is a command line, split on purpose
+	if [ -n "$play" ]; then
+		{ $play <"$tmp/shutter.raw" >/dev/null 2>&1 || printf '\a' >&2; } &
+	else
+		printf '\a' >&2
+	fi
+}
+
+crop=''
+if [ -n "$region" ]; then
+	echo "drag a region..."
+	magick import "$tmp/sel.png" || die "selection failed"
+	crop="-crop $(magick identify -format '%wx%h%X%Y' "$tmp/sel.png")" # e.g. -crop 200x160+100+100
+fi
+
+save() {
+	set -- "$tmp"/f*.png
+	[ -e "$1" ] || die "no frames, nothing saved"
+	trap 'exit 130' INT # 2nd Ctrl-C aborts instead of re-entering save
+	printf '\nencoding %d frames... (Ctrl-C again aborts)\n' $#
+	cs=$(awk "BEGIN { print int($delay * 100 + .5) }") # delay is in 1/100 s
+	# webp:lossless is ignored by GIF; GIF itself is capped at 256 colours/frame
+	magick -delay "$cs" -loop 0 "$@" -define webp:lossless=true "$tmp/out.$ext" &&
+		mv -f -- "$tmp/out.$ext" "$out" && # atomic: never a half-written OUT
+		printf 'saved %s\n' "$out"
+	exit $?
+}
+trap save INT
+
+printf '%s = frame, Ctrl-C here = save\n' "$keyname"
+# Keyboard-only stream is low volume, so a plain read loop keeps up (and,
+# unlike mawk, read doesn't buffer). Async lists ignore SIGINT, so Ctrl-C
+# reaches only save(). ponytail: after kill, xinput exits on the next key
+# event (SIGPIPE).
+xinput test-xi2 --root "Virtual core keyboard" | {
+	n=0 down='' ev=''
+	while read -r f1 f2 rest; do
+		case $f1 in
+		EVENT) ev=$rest ;; # e.g. "13 (RawKeyPress)"
+		detail:)
+			[ "$f2" = "$key" ] || continue
+			case $ev in
+			*RawKeyRelease*) down='' ;;
+			*RawKeyPress*)
+				[ -z "$down" ] || continue # one frame per press: no repeats/dupes
+				down=1 n=$((n + 1))
+				# shellcheck disable=SC2086 # $crop: empty or two words, split on purpose
+				if magick import -window root $crop +repage "$(printf '%s/f%04d.png' "$tmp" "$n")"; then
+					shutter; echo "frame $n"
+				else
+					echo "frame $n failed" >&2
+				fi ;;
+			esac ;;
+		esac
+	done
+} &
+pid=$!
+wait "$pid"
+save # X or xinput died: keep what we have
