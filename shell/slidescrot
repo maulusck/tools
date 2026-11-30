@@ -1,19 +1,28 @@
 #!/bin/sh
-# slidescrot v1.3 - GIF/WebP slideshow from ad-hoc screenshots taken with a hotkey.
-# Needs: Xorg, xinput, xmodmap, ImageMagick 7 (magick). POSIX sh.
-# Optional: paplay or aplay for the shutter sound (else terminal bell).
+# slidescrot v2 - GIF/WebP slideshow from ad-hoc screenshots taken with a hotkey.
+# shellcheck disable=SC2317 # shot() runs from a trap; shellcheck cannot see it
+# POSIX sh. Works on X11 and Wayland; picks its tools at startup:
+#   encode   magick (ImageMagick 7)                                   required
+#   capture  X11: magick import | Wayland: grim, spectacle or gnome-screenshot
+#   region   X11: magick import | Wayland: slurp + grim
+#   hotkey   X11: xinput + xmodmap | Wayland: libinput (needs read access to
+#            /dev/input, i.e. the input group), else bind KEY in your
+#            compositor to: pkill -USR1 -x slidescrot
+#   sound    paplay or aplay, else terminal bell
 
 usage() {
 	cat <<EOF
 usage: slidescrot [-qr] [-k KEY] [-d SEC] OUT.gif|OUT.webp
 Press KEY in any window to take a frame; Ctrl-C here saves OUT (.webp = lossless).
   -r      select a screen region first (used for every frame)
-  -k KEY  frame key name (default F8; names: xmodmap -pke)
+  -k KEY  frame key (default F8)
   -d SEC  seconds per frame (default 1)
   -q      no shutter sound
+Any session: pkill -USR1 -x slidescrot also takes a frame.
 EOF
 }
 die() { printf 'slidescrot: %s\n' "$*" >&2; exit 1; }
+has() { command -v "$1" >/dev/null; }
 
 region='' keyname=F8 delay=1 quiet=''
 while getopts qrk:d:h opt; do
@@ -31,15 +40,9 @@ shift $((OPTIND - 1))
 out=$1
 case $out in *.gif | *.webp) ;; *) die "OUT must end in .gif or .webp" ;; esac
 ext=${out##*.} # magick picks the format from it
-
-for c in xinput xmodmap magick; do
-	command -v "$c" >/dev/null || die "missing: $c"
-done
-[ -n "$DISPLAY" ] || die "no X display"
 case $delay in '' | '.' | *[!0-9.]* | *.*.*) die "bad -d: $delay" ;; esac
 [ -w "$(dirname -- "$out")" ] || die "can't write: $(dirname -- "$out")"
-key=$(xmodmap -pke | awk -v n="$keyname" '$4 == n { print $2; exit }')
-[ -n "$key" ] || die "unknown key: $keyname"
+has magick || die "missing: magick (ImageMagick 7)"
 
 # mkdir is atomic and won't follow a planted symlink; trap only once it's ours
 tmp=${XDG_RUNTIME_DIR:-/tmp}/slidescrot.$$
@@ -49,14 +52,51 @@ trap 'kill $pid 2>/dev/null; rm -rf -- "$tmp"' EXIT
 trap 'exit 1' HUP TERM
 export MAGICK_TEMPORARY_PATH="$tmp" # ImageMagick scratch files die with $tmp too
 
-# Shutter: synthesize a camera "click-clack" once (two noise bursts ringing
-# 2-pole resonators; raw 22.05 kHz s16le mono, 0.12 s) and play it per frame.
-# No player, or it fails: terminal bell.
+# --- capture backend: Wayland is tried first (XWayland also sets DISPLAY) ---
+crop='' geom=''
+capture() { # $1 = output png
+	# shellcheck disable=SC2086 # $crop: empty or two words, split on purpose
+	case $cap in
+	x11) magick import -window root $crop +repage "$1" ;;
+	grim) if [ -n "$geom" ]; then grim -g "$geom" "$1"; else grim "$1"; fi ;;
+	spectacle) spectacle -b -n -f -o "$1" && [ -s "$1" ] ;;
+	gnome) gnome-screenshot -f "$1" && [ -s "$1" ] ;;
+	esac
+}
+if [ -n "$WAYLAND_DISPLAY" ]; then
+	for cap in grim spectacle gnome-screenshot ''; do # first that really works
+		[ -n "$cap" ] || die "no working Wayland screenshot tool (grim, spectacle, gnome-screenshot)"
+		has "$cap" || continue
+		cap=${cap%-screenshot}
+		capture "$tmp/probe.png" 2>/dev/null && break
+	done
+elif [ -n "$DISPLAY" ]; then
+	cap=x11
+	for c in xinput xmodmap; do has "$c" || die "missing: $c"; done
+else
+	die "no X11 or Wayland display"
+fi
+
+if [ -n "$region" ]; then
+	if [ "$cap" = x11 ]; then
+		echo "drag a region..."
+		magick import "$tmp/sel.png" || die "selection failed"
+		crop="-crop $(magick identify -format '%wx%h%X%Y' "$tmp/sel.png")" # e.g. -crop 200x160+100+100
+	elif [ "$cap" = grim ] && has slurp; then
+		echo "drag a region..."
+		geom=$(slurp) || die "selection failed" # "X,Y WxH"; grim handles scaling
+	else
+		die "-r on Wayland needs grim + slurp"
+	fi
+fi
+
+# --- shutter: synthesize a camera "click-clack" once (two noise bursts
+# ringing 2-pole resonators; raw 22.05 kHz s16le mono, 0.12 s) ---
 play=''
 if [ -z "$quiet" ]; then
-	if command -v paplay >/dev/null; then
+	if has paplay; then
 		play='paplay --raw --format=s16le --rate=22050 --channels=1'
-	elif command -v aplay >/dev/null; then
+	elif has aplay; then
 		play='aplay -q -t raw -f S16_LE -r 22050 -c 1'
 	fi
 	[ -z "$play" ] || LC_ALL=C awk '
@@ -94,17 +134,22 @@ shutter() {
 	fi
 }
 
-crop=''
-if [ -n "$region" ]; then
-	echo "drag a region..."
-	magick import "$tmp/sel.png" || die "selection failed"
-	crop="-crop $(magick identify -format '%wx%h%X%Y' "$tmp/sel.png")" # e.g. -crop 200x160+100+100
-fi
-
+# --- frames: every trigger arrives as SIGUSR1 to this shell ---
+# ponytail: signals don't queue; a press during a running capture is dropped
+n=0
+shot() {
+	n=$((n + 1))
+	if capture "$(printf '%s/f%04d.png' "$tmp" "$n")"; then
+		shutter; echo "frame $n"
+	else
+		echo "frame $n failed" >&2; n=$((n - 1))
+	fi
+}
 save() {
+	trap '' USR1
+	trap 'exit 130' INT # 2nd Ctrl-C aborts instead of re-entering save
 	set -- "$tmp"/f*.png
 	[ -e "$1" ] || die "no frames, nothing saved"
-	trap 'exit 130' INT # 2nd Ctrl-C aborts instead of re-entering save
 	printf '\nencoding %d frames... (Ctrl-C again aborts)\n' $#
 	cs=$(awk "BEGIN { print int($delay * 100 + .5) }") # delay is in 1/100 s
 	# webp:lossless is ignored by GIF; GIF itself is capped at 256 colours/frame
@@ -113,35 +158,45 @@ save() {
 		printf 'saved %s\n' "$out"
 	exit $?
 }
+trap shot USR1
 trap save INT
 
-printf '%s = frame, Ctrl-C here = save\n' "$keyname"
-# Keyboard-only stream is low volume, so a plain read loop keeps up (and,
-# unlike mawk, read doesn't buffer). Async lists ignore SIGINT, so Ctrl-C
-# reaches only save(). ponytail: after kill, xinput exits on the next key
-# event (SIGPIPE).
-xinput test-xi2 --root "Virtual core keyboard" | {
-	n=0 down='' ev=''
-	while read -r f1 f2 rest; do
-		case $f1 in
-		EVENT) ev=$rest ;; # e.g. "13 (RawKeyPress)"
-		detail:)
-			[ "$f2" = "$key" ] || continue
-			case $ev in
-			*RawKeyRelease*) down='' ;;
-			*RawKeyPress*)
-				[ -z "$down" ] || continue # one frame per press: no repeats/dupes
-				down=1 n=$((n + 1))
-				# shellcheck disable=SC2086 # $crop: empty or two words, split on purpose
-				if magick import -window root $crop +repage "$(printf '%s/f%04d.png' "$tmp" "$n")"; then
-					shutter; echo "frame $n"
-				else
-					echo "frame $n failed" >&2
-				fi ;;
-			esac ;;
-		esac
-	done
-} &
+# --- hotkey reader: just signals us, once per press ---
+# Async lists ignore SIGINT, so Ctrl-C reaches only save(). ponytail: after
+# kill, a reader exits on its next input event (SIGPIPE).
+me=$$
+input_ok=''
+for e in /dev/input/event*; do [ -r "$e" ] && input_ok=1 && break; done
+if [ "$cap" = x11 ]; then
+	key=$(xmodmap -pke | awk -v n="$keyname" '$4 == n { print $2; exit }')
+	[ -n "$key" ] || die "unknown key: $keyname (names: xmodmap -pke)"
+	xinput test-xi2 --root "Virtual core keyboard" | {
+		down='' ev=''
+		while read -r f1 f2 rest; do
+			case $f1 in
+			EVENT) ev=$rest ;; # e.g. "13 (RawKeyPress)"
+			detail:)
+				[ "$f2" = "$key" ] || continue
+				case $ev in
+				*RawKeyRelease*) down='' ;; # down: no auto-repeat, no dupes
+				*RawKeyPress*) [ -n "$down" ] || { down=1; kill -USR1 "$me"; } ;;
+				esac ;;
+			esac
+		done
+	} &
+elif has libinput && [ -n "$input_ok" ]; then
+	# evdev name: F8 -> KEY_F8, Scroll_Lock -> KEY_SCROLLLOCK; libinput sends no repeats
+	evkey=KEY_$(printf '%s' "$keyname" | tr -d _ | tr '[:lower:]' '[:upper:]')
+	libinput debug-events --show-keycodes 2>/dev/null | while read -r line; do
+		case $line in *KEYBOARD_KEY*[[:space:]]"$evkey ("*") pressed") kill -USR1 "$me" ;; esac
+	done &
+else
+	printf 'Wayland without input access: bind %s in your compositor to\n  pkill -USR1 -x slidescrot\n(or join the input group for zero-setup keys)\n' "$keyname"
+	sleep 2147483647 & # nothing to read; keeps the wait loop below alive
+fi
 pid=$!
-wait "$pid"
-save # X or xinput died: keep what we have
+
+printf '%s = frame, Ctrl-C here = save\n' "$keyname"
+# wait returns early on every trapped USR1; loop until the reader dies
+while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
+save # display or reader died: keep what we have
