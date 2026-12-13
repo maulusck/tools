@@ -1,0 +1,17 @@
+#!/bin/sh
+# w2x: Wayland(HiDPI) host -> X11 guest. Undoes GTK's integer-scale upsizing of spice auto-resize.
+# usage: [S=host_scale_%] w2x [-v]
+S=${S:-100}   # calibration knob, your host's display scale in %
+[ "$1" = -v ] && v=1
+last=
+xev -root -event randr | while read -r l; do
+  case $l in *RRScreenChangeNotify*) ;; *) continue ;; esac
+  set -- $(xrandr --current | awk '/^Screen/{w=$8;h=$10;sub(",","",h)} / connected/{print $1,w,h;exit}')
+  [ "$2x$3" = "$last" ] && continue
+  w=$(( $2 * S / 1600 * 8 )) h=$(( $3 * S / 200 ))   # ponytail: w%8 so cvt can't round it and re-trigger; /200 assumes GTK rounded the scale to 2
+  last=${w}x$h n=w2x-$last
+  [ "$v" ] && echo "w2x: $1 $2x$3 -> $last" >&2
+  xrandr --newmode $n $(cvt $w $h | sed -n 's/^Modeline "[^"]*"//p') 2>/dev/null
+  xrandr --addmode $1 $n 2>/dev/null
+  xrandr --output $1 --mode $n
+done
