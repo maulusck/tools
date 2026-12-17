@@ -2,5 +2,5 @@
 set -e
 # ~/.local/bin/brew-routine -> `brew routine`
 brew update
-brew upgrade
+brew upgrade ${@}
 brew cleanup
